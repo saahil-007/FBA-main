@@ -17,29 +17,38 @@ import StudentCapture from "./pages/StudentCapture";
 import NiceTry from "./pages/NiceTry";
 import NotFound from "./pages/NotFound";
 import { useEffect, useState } from "react";
-import { supabase } from "./lib/supabase";
+import { authApi, getToken } from "./lib/api";
 
 const queryClient = new QueryClient();
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-  const [session, setSession] = useState<any>(null);
+  const [authenticated, setAuthenticated] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
+    const token = getToken();
+    if (!token) {
+      setAuthenticated(false);
       setLoading(false);
-    });
+      return;
+    }
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-    });
-
-    return () => subscription.unsubscribe();
+    authApi
+      .me()
+      .then(() => {
+        setAuthenticated(true);
+      })
+      .catch(() => {
+        authApi.logout();
+        setAuthenticated(false);
+      })
+      .finally(() => {
+        setLoading(false);
+      });
   }, []);
 
   if (loading) return null;
-  if (!session) return <Navigate to="/login" />;
+  if (!authenticated) return <Navigate to="/login" />;
 
   return <>{children}</>;
 };

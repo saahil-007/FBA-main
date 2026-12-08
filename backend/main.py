@@ -11,14 +11,20 @@ from fpdf import FPDF
 
 import numpy as np
 import cv2
-from fastapi import FastAPI, UploadFile, File, HTTPException, Response, Request
+from fastapi import FastAPI, UploadFile, File, HTTPException, Response, Request, Depends
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from supabase import create_client, Client
 from dotenv import load_dotenv
 from huggingface_hub import hf_hub_download
 
 # Import custom services
+from db import create_db_from_env, Database
+from auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_user,
+)
 from services.face_detector import FaceDetector
 from services.face_recognizer import FaceRecognizer
 from services.embeddings_updation import EmbeddingManager
@@ -74,6 +80,8 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down FBA Backend...")
     if embedding_manager:
         embedding_manager.clear_cache()
+    if db:
+        db.close()
 
 async def initialize_services():
     global detector, recognizer, embedding_manager, init_error, init_status
@@ -106,7 +114,7 @@ async def initialize_services():
         recognizer = FaceRecognizer(rec_path)
         logger.info("Recognizer initialized.")
         
-        embedding_manager = EmbeddingManager(supabase)
+        embedding_manager = EmbeddingManager(db)
         logger.info("Embedding manager initialized.")
         
         init_status = "ready"
@@ -133,15 +141,8 @@ app.add_middleware(
     expose_headers=["*"],
 )
 
-# Supabase setup
-SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_ANON_KEY")
-
-if not SUPABASE_URL or not SUPABASE_KEY:
-    logger.error("SUPABASE_URL or SUPABASE_KEY/SUPABASE_ANON_KEY not found in environment variables.")
-    raise RuntimeError("Missing Supabase configuration")
-
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Neon Postgres setup
+db: Database = create_db_from_env()
 
 @app.get("/health")
 async def health_check():
@@ -168,30 +169,26 @@ async def check_session_validity(session_id: str):
     Returns the session data or None if not found.
     """
     try:
-        resp = supabase.table("sessions").select("*").eq("id", session_id).execute()
-        if not resp.data:
+        session = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (session_id,))
+        if not session:
             return None
-        
-        session = resp.data[0]
+
         if session.get("status") != "active":
             return session
-            
+
         # Check time limit (1 hour)
         created_at_str = session.get("created_at")
         if created_at_str:
-            # Supabase returns ISO format strings
             created_at = datetime.fromisoformat(created_at_str.replace('Z', '+00:00'))
             now = datetime.now(timezone.utc)
-            
+
             if now - created_at > timedelta(hours=1):
                 logger.info(f"Session {session_id} expired (created at {created_at_str}). Closing it.")
-                # Update DB
-                supabase.table("sessions").update({"status": "completed"}).eq("id", session_id).execute()
+                db.execute("UPDATE sessions SET status = 'completed' WHERE id = %s", (session_id,))
                 session["status"] = "completed"
-                # Clear cache
                 if embedding_manager:
                     embedding_manager.clear_cache(session_id)
-        
+
         return session
     except Exception as e:
         logger.error(f"Error checking session validity for {session_id}: {e}")
@@ -271,31 +268,36 @@ async def create_session(request: SessionCreate):
                     detail="Invalid classroom format. Must be a number between 301 and 1110"
                 )
 
-        # 1. Insert session into Supabase
-        # Note: The schema for attendance_sessions might require class_id instead of branch/year/division
-        # We'll need to find the class_id first or ensure the table supports these fields.
-        # Based on previous investigation, the table is likely 'attendance_sessions'.
-        session_data = {
-            "branch": request.branch,
-            "year": request.year,
-            "division": request.division,
-            "subject": request.subject,
-            "teacher_id": request.teacher_id,
-            "status": "active",
-            "capture_mode": request.capture_mode,
-            "geofence_radius": request.geofence_radius,
-            "class_name": request.classroom,
-            "teacher_latitude": request.teacher_lat,
-            "teacher_longitude": request.teacher_lon,
-            "location_captured_at": datetime.now(timezone.utc).isoformat() if request.teacher_lat and request.teacher_lon else None,
-            "use_teacher_location": True  # Temporary: always use teacher location
-        }
-        resp = supabase.table("sessions").insert(session_data).execute()
-        
-        if not resp.data:
+        # 1. Insert session into Neon Postgres
+        created_row = db.execute_returning(
+            """
+            INSERT INTO sessions (
+                branch, year, division, subject, teacher_id, status,
+                capture_mode, geofence_radius, class_name,
+                teacher_latitude, teacher_longitude, location_captured_at, use_teacher_location
+            )
+            VALUES (%s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s, TRUE)
+            RETURNING *
+            """,
+            (
+                request.branch,
+                request.year,
+                request.division,
+                request.subject,
+                request.teacher_id,
+                request.capture_mode,
+                request.geofence_radius,
+                request.classroom,
+                request.teacher_lat,
+                request.teacher_lon,
+                datetime.now(timezone.utc) if request.teacher_lat and request.teacher_lon else None,
+            ),
+        )
+
+        if not created_row:
             raise HTTPException(status_code=500, detail="Failed to create session in database")
-        
-        session_id = resp.data[0]["id"]
+
+        session_id = created_row["id"]
         logger.info(f"Created new session: {session_id} for {request.branch} {request.year} {request.division}")
 
         # 2. Instantly load descriptors into local cache
@@ -523,21 +525,16 @@ async def recognize(session_id: str, request: Request, file: UploadFile = File(.
 
         async def mark_student(student_id, match_info):
             try:
-                # Mark attendance (Unique constraint in DB handles duplicates)
-                insert_data = {
-                    "session_id": session_id,
-                    "student_id": student_id
-                }
-                # Use a single insert attempt - unique constraint handles concurrency
-                try:
-                    mark_resp = supabase.table("attendance_records").insert(insert_data).execute()
-                    return "marked_now"
-                except Exception as e:
-                    # Check if it's a duplicate key error (code 23505 in Postgres)
-                    error_msg = str(e).lower()
-                    if "duplicate key" in error_msg or "23505" in error_msg:
-                        return "already_marked"
-                    raise e
+                inserted = db.execute_returning(
+                    """
+                    INSERT INTO attendance_records (session_id, student_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (session_id, student_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    (session_id, student_id),
+                )
+                return "marked_now" if inserted else "already_marked"
             except Exception as e:
                 logger.error(f"Failed to mark student {student_id}: {e}")
                 return "error"
@@ -573,12 +570,10 @@ async def clear_session_cache(session_id: str):
 async def get_sessions():
     """Fetch all sessions sorted by created_at"""
     try:
-        resp = supabase.table("sessions").select("*").order("created_at", desc=True).execute()
-        sessions = resp.data
-        
+        sessions = db.fetch_all("SELECT * FROM sessions ORDER BY created_at DESC")
+
         # Auto-close expired sessions
         now = datetime.now(timezone.utc)
-        updated = False
         for session in sessions:
             if session.get("status") == "active":
                 created_at_str = session.get("created_at")
@@ -586,10 +581,9 @@ async def get_sessions():
                     created_at = datetime.fromisoformat(created_at_str.replace('Z', '+00:00'))
                     if now - created_at > timedelta(hours=1):
                         logger.info(f"Closing expired session {session['id']} during fetch")
-                        supabase.table("sessions").update({"status": "completed"}).eq("id", session["id"]).execute()
+                        db.execute("UPDATE sessions SET status = 'completed' WHERE id = %s", (session["id"],))
                         session["status"] = "completed"
-                        updated = True
-        
+
         return sessions
     except Exception as e:
         logger.exception("Error fetching sessions")
@@ -599,22 +593,24 @@ async def get_sessions():
 async def get_session_attendance(session_id: str):
     """Fetch attendance records for a specific session"""
     try:
-        # Get attendance records joined with student info
-        resp = supabase.table("attendance_records")\
-            .select("*, students(name, roll_no)")\
-            .eq("session_id", session_id)\
-            .execute()
-        
-        # Format the data
-        attendance = []
-        for record in resp.data:
-            attendance.append({
-                "student_id": record["student_id"],
-                "name": record["students"]["name"],
-                "roll_no": record["students"]["roll_no"],
-                "marked_at": record["created_at"]
-            })
-        return attendance
+        rows = db.fetch_all(
+            """
+            SELECT ar.student_id, ar.created_at, s.name, s.roll_no
+            FROM attendance_records ar
+            JOIN students s ON s.id = ar.student_id
+            WHERE ar.session_id = %s
+            """,
+            (session_id,),
+        )
+        return [
+            {
+                "student_id": r["student_id"],
+                "name": r["name"],
+                "roll_no": r["roll_no"],
+                "marked_at": r["created_at"],
+            }
+            for r in rows
+        ]
     except Exception as e:
         logger.exception(f"Error fetching attendance for session {session_id}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -624,23 +620,27 @@ async def export_session(session_id: str, format: str):
     """Export session attendance in CSV or PDF format"""
     try:
         # 1. Fetch session details
-        session_resp = supabase.table("sessions").select("*").eq("id", session_id).single().execute()
-        if not session_resp.data:
+        session = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (session_id,))
+        if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        session = session_resp.data
-        
+
         # 2. Fetch attendance records
-        attendance_resp = supabase.table("attendance_records")\
-            .select("*, students(name, roll_no)")\
-            .eq("session_id", session_id)\
-            .execute()
-        
+        records = db.fetch_all(
+            """
+            SELECT ar.created_at, s.name, s.roll_no
+            FROM attendance_records ar
+            JOIN students s ON s.id = ar.student_id
+            WHERE ar.session_id = %s
+            """,
+            (session_id,),
+        )
+
         # 3. Prepare data for export
         data = []
-        for record in attendance_resp.data:
+        for record in records:
             data.append({
-                "Roll No": record["students"]["roll_no"],
-                "Name": record["students"]["name"],
+                "Roll No": record["roll_no"],
+                "Name": record["name"],
                 "Marked At": record["created_at"]
             })
         
@@ -722,12 +722,10 @@ async def validate_location(request: LocationValidationRequest):
     """
     try:
         # Get session info
-        session_resp = supabase.table("sessions").select("*").eq("id", request.session_id).single().execute()
-        
-        if not session_resp.data:
+        session = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (request.session_id,))
+
+        if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        
-        session = session_resp.data
         
         # Determine geofence center (Priority: Teacher Location > Classroom Location)
         # For now, per user request, we default to teacher location if available
@@ -740,8 +738,7 @@ async def validate_location(request: LocationValidationRequest):
         if (geofence_lat is None or geofence_lon is None) and session.get("capture_mode") != "student":
             class_name = session.get("class_name")
             if class_name:
-                classroom_resp = supabase.table("classrooms").select("*").eq("room_no", class_name).single().execute()
-                classroom = classroom_resp.data
+                classroom = db.fetch_one("SELECT * FROM classrooms WHERE room_no = %s", (class_name,))
                 if classroom:
                     geofence_lat = classroom.get("latitude")
                     geofence_lon = classroom.get("longitude")
@@ -824,39 +821,50 @@ async def student_self_capture(
         
         # Check IP attendance (One Device One Attendance)
         client_ip = _get_client_ip(request)
-        ip_check = supabase.table("attendance_records").select("id").eq("session_id", session_id).eq("ip_address", client_ip).execute()
-        if ip_check.data and len(ip_check.data) > 0:
+        ip_check = db.fetch_one(
+            "SELECT id FROM attendance_records WHERE session_id = %s AND ip_address = %s",
+            (session_id, client_ip),
+        )
+        if ip_check:
             return {
                 "success": False,
                 "error": "IP already marked",
                 "already_marked": True,
                 "message": "Attendance already marked from this device"
             }
-        
+
         # 2. Load embeddings cache (same as teacher mode)
         known_embeddings = embedding_manager.get_session_embeddings(session_id)
         if known_embeddings is None:
             known_embeddings = await embedding_manager.load_session_embeddings(session_id)
             if known_embeddings is None:
                 raise HTTPException(status_code=404, detail="Session embeddings not loaded")
-        
+
         # 3. Validate roll number and get student
-        student_resp = supabase.table("students").select("id, name, roll_no").eq("roll_no", roll_number).eq("branch", session.get("branch")).eq("year", session.get("year")).eq("division", session.get("division")).single().execute()
-        
-        if not student_resp.data:
+        student = db.fetch_one(
+            """
+            SELECT id, name, roll_no FROM students
+            WHERE roll_no = %s AND branch ILIKE %s AND year ILIKE %s AND division ILIKE %s
+            """,
+            (roll_number, session.get("branch"), session.get("year"), session.get("division")),
+        )
+
+        if not student:
             return {
                 "success": False,
                 "error": "Invalid roll number",
                 "message": f"No student found with roll number {roll_number} in this class",
                 "location_valid": False
             }
-        
-        student = student_resp.data
+
         student_id = student["id"]
-        
+
         # 4. Check if already marked
-        existing = supabase.table("attendance_records").select("*").eq("session_id", session_id).eq("student_id", student_id).execute()
-        if existing.data:
+        existing = db.fetch_one(
+            "SELECT id FROM attendance_records WHERE session_id = %s AND student_id = %s",
+            (session_id, student_id),
+        )
+        if existing:
             return {
                 "success": False,
                 "error": "Already marked",
@@ -886,8 +894,7 @@ async def student_self_capture(
         
         # Try to get classroom coordinates as fallback (ONLY if not student capture mode)
         if session.get("class_name") and session.get("capture_mode") != "student":
-            classroom_resp = supabase.table("classrooms").select("*").eq("room_no", session.get("class_name")).single().execute()
-            classroom = classroom_resp.data if classroom_resp.data else None
+            classroom = db.fetch_one("SELECT * FROM classrooms WHERE room_no = %s", (session.get("class_name"),))
             if classroom:
                 classroom_lat = classroom.get("latitude")
                 classroom_lon = classroom.get("longitude")
@@ -1047,21 +1054,28 @@ async def student_self_capture(
             # Continue anyway - liveness is a bonus check
         
         # 11. Mark attendance
-        attendance_data = {
-            "session_id": session_id,
-            "student_id": student_id,
-            "liveness_verified": True,
-            "location_verified": location_verified,
-            "student_latitude": student_lat,
-            "student_longitude": student_lon,
-            "distance_from_classroom": distance_from_classroom,
-            "verification_method": "student_self_capture",
-            "ip_address": _get_client_ip(request)
-        }
-        
-        mark_resp = supabase.table("attendance_records").insert(attendance_data).execute()
-        
-        if not mark_resp.data:
+        mark_row = db.execute_returning(
+            """
+            INSERT INTO attendance_records (
+                session_id, student_id, liveness_verified, location_verified,
+                student_latitude, student_longitude, distance_from_classroom,
+                verification_method, ip_address
+            )
+            VALUES (%s, %s, TRUE, %s, %s, %s, %s, 'student_self_capture', %s)
+            RETURNING id
+            """,
+            (
+                session_id,
+                student_id,
+                location_verified,
+                student_lat,
+                student_lon,
+                distance_from_classroom,
+                _get_client_ip(request),
+            ),
+        )
+
+        if not mark_row:
             raise HTTPException(status_code=500, detail="Failed to mark attendance")
         
         # Track this device to prevent multiple submissions
@@ -1120,8 +1134,11 @@ async def student_recognize(
         
         # Check IP attendance (One Device One Attendance)
         client_ip = _get_client_ip(request)
-        ip_check = supabase.table("attendance_records").select("id").eq("session_id", session_id).eq("ip_address", client_ip).execute()
-        if ip_check.data and len(ip_check.data) > 0:
+        ip_check = db.fetch_one(
+            "SELECT id FROM attendance_records WHERE session_id = %s AND ip_address = %s",
+            (session_id, client_ip),
+        )
+        if ip_check:
             return {
                 "success": False,
                 "error": "IP already marked",
@@ -1298,12 +1315,28 @@ async def student_recognize(
             }
             
             try:
-                mark_resp = supabase.table("attendance_records").insert(attendance_data).execute()
-                if mark_resp.data:
+                mark_row = db.execute_returning(
+                    """
+                    INSERT INTO attendance_records (
+                        session_id, student_id, liveness_verified, location_verified,
+                        student_latitude, student_longitude, verification_method, ip_address
+                    )
+                    VALUES (%s, %s, TRUE, TRUE, %s, %s, 'student_self_capture_auto', %s)
+                    RETURNING id
+                    """,
+                    (
+                        session_id,
+                        student_id,
+                        student_lat,
+                        student_lon,
+                        _get_client_ip(request),
+                    ),
+                )
+                if mark_row:
                     # Track device
                     device_id = _get_device_fingerprint(request)
                     _mark_device_attendance(session_id, device_id, student_data["name"], roll_number)
-                    
+
                     return {
                         "success": True,
                         "face_detected": True,
@@ -1316,9 +1349,9 @@ async def student_recognize(
                     }
             except Exception as e:
                 logger.error(f"Error marking attendance: {e}")
-                
+
                 # Check for duplicate key error (PostgreSQL code 23505)
-                if "23505" in str(e) or "duplicate key" in str(e).lower():
+                if "23505" in str(e) or "duplicate key" in str(e).lower() or "unique" in str(e).lower():
                      return {
                         "success": True,
                         "face_detected": True,
@@ -1396,16 +1429,16 @@ async def get_classroom_location(room_no: str):
     Get classroom location coordinates.
     """
     try:
-        resp = supabase.table("classrooms").select("*").eq("room_no", room_no).single().execute()
-        
-        if not resp.data:
+        classroom = db.fetch_one("SELECT * FROM classrooms WHERE room_no = %s", (room_no,))
+
+        if not classroom:
             raise HTTPException(status_code=404, detail="Classroom not found")
-        
+
         return {
             "room_no": room_no,
-            "latitude": resp.data.get("latitude"),
-            "longitude": resp.data.get("longitude"),
-            "location_configured": resp.data.get("latitude") is not None and resp.data.get("longitude") is not None
+            "latitude": classroom.get("latitude"),
+            "longitude": classroom.get("longitude"),
+            "location_configured": classroom.get("latitude") is not None and classroom.get("longitude") is not None
         }
         
     except HTTPException:
@@ -1443,24 +1476,29 @@ async def update_teacher_location(session_id: str, request: UpdateTeacherLocatio
             )
         
         # Update teacher location
-        update_data = {
-            "teacher_latitude": request.latitude,
-            "teacher_longitude": request.longitude,
-            "location_captured_at": datetime.now(timezone.utc).isoformat(),
-            "use_teacher_location": True
-        }
-        
-        resp = supabase.table("sessions").update(update_data).eq("id", session_id).execute()
-        
-        if not resp.data:
+        now_utc = datetime.now(timezone.utc)
+        updated_row = db.execute_returning(
+            """
+            UPDATE sessions
+            SET teacher_latitude = %s,
+                teacher_longitude = %s,
+                location_captured_at = %s,
+                use_teacher_location = TRUE
+            WHERE id = %s
+            RETURNING id
+            """,
+            (request.latitude, request.longitude, now_utc, session_id),
+        )
+
+        if not updated_row:
             raise HTTPException(status_code=500, detail="Failed to update teacher location")
-        
+
         return {
             "success": True,
             "message": "Teacher location updated successfully",
             "latitude": request.latitude,
             "longitude": request.longitude,
-            "updated_at": update_data["location_captured_at"]
+            "updated_at": now_utc.isoformat()
         }
         
     except HTTPException:
@@ -1502,11 +1540,11 @@ async def get_geofence_info(session_id: str):
             geofence_info["center_longitude"] = teacher_lon
         elif session.get("class_name"):
             # Try to get classroom location
-            classroom_resp = supabase.table("classrooms").select("*").eq("room_no", session.get("class_name")).single().execute()
-            if classroom_resp.data and classroom_resp.data.get("latitude"):
+            classroom = db.fetch_one("SELECT * FROM classrooms WHERE room_no = %s", (session.get("class_name"),))
+            if classroom and classroom.get("latitude"):
                 geofence_info["geofence_source"] = "classroom"
-                geofence_info["center_latitude"] = classroom_resp.data.get("latitude")
-                geofence_info["center_longitude"] = classroom_resp.data.get("longitude")
+                geofence_info["center_latitude"] = classroom.get("latitude")
+                geofence_info["center_longitude"] = classroom.get("longitude")
         
         return geofence_info
         
@@ -1540,28 +1578,28 @@ async def update_teacher_location(request: TeacherLocationUpdateRequest):
             raise HTTPException(status_code=400, detail="Invalid longitude. Must be between -180 and 180.")
         
         # Get session
-        session_resp = supabase.table("sessions").select("*").eq("id", request.session_id).single().execute()
-        if not session_resp.data:
+        session = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (request.session_id,))
+        if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        
-        session = session_resp.data
-        
+
         # Only update active sessions
         if session.get("status") != "active":
             raise HTTPException(status_code=400, detail="Cannot update location for inactive session")
-        
+
         # Update teacher location with 5 decimal precision as requested
-        update_data = {
-            "teacher_latitude": round(request.teacher_lat, 5),
-            "teacher_longitude": round(request.teacher_lon, 5)
-        }
-        
-        update_resp = supabase.table("sessions").update(update_data).eq("id", request.session_id).execute()
-        
-        # In recent versions of supabase/postgrest, .execute() raises an exception on error.
-        # If we reach here, the request was successful.
-        if not update_resp.data:
-             logger.warning(f"Update location successful but no data returned for session {request.session_id}")
+        updated_row = db.execute_returning(
+            """
+            UPDATE sessions
+            SET teacher_latitude = %s,
+                teacher_longitude = %s
+            WHERE id = %s
+            RETURNING id
+            """,
+            (round(request.teacher_lat, 5), round(request.teacher_lon, 5), request.session_id),
+        )
+
+        if not updated_row:
+            logger.warning(f"Update location successful but no data returned for session {request.session_id}")
         
         logger.info(f"Updated teacher location for session {request.session_id}: ({request.teacher_lat}, {request.teacher_lon})")
         
@@ -1621,19 +1659,23 @@ async def check_attendance_status(session_id: str, request: Request):
         
         # Check database for this IP in this session
         # This is the primary check for "One Device One Attendance"
-        ip_records = supabase.table("attendance_records").select("student_id, created_at, students(name, roll_no)")\
-            .eq("session_id", session_id)\
-            .eq("ip_address", client_ip)\
-            .execute()
-            
-        if ip_records.data and len(ip_records.data) > 0:
-            record = ip_records.data[0]
-            student_info = record.get("students", {})
+        ip_record = db.fetch_one(
+            """
+            SELECT ar.student_id, ar.created_at, s.name, s.roll_no
+            FROM attendance_records ar
+            LEFT JOIN students s ON s.id = ar.student_id
+            WHERE ar.session_id = %s AND ar.ip_address = %s
+            LIMIT 1
+            """,
+            (session_id, client_ip),
+        )
+
+        if ip_record:
             return {
                 "already_marked": True,
-                "student_name": student_info.get("name") if student_info else "Unknown",
-                "roll_number": student_info.get("roll_no") if student_info else "Unknown",
-                "marked_at": record.get("created_at"),
+                "student_name": ip_record.get("name") or "Unknown",
+                "roll_number": ip_record.get("roll_no") or "Unknown",
+                "marked_at": ip_record.get("created_at"),
                 "message": "Attendance already marked from this device (IP check)"
             }
 
@@ -1702,34 +1744,43 @@ async def check_roll_attendance(session_id: str, roll_number: str, request: Requ
             raise HTTPException(status_code=404, detail="Session not found")
         
         # Get student by roll number
-        student_resp = supabase.table("students").select("id, name, roll_no").eq("roll_no", roll_number).eq("branch", session.get("branch")).eq("year", session.get("year")).eq("division", session.get("division")).single().execute()
-        
-        if not student_resp.data:
+        student = db.fetch_one(
+            """
+            SELECT id, name, roll_no FROM students
+            WHERE roll_no = %s AND branch ILIKE %s AND year ILIKE %s AND division ILIKE %s
+            """,
+            (roll_number, session.get("branch"), session.get("year"), session.get("division")),
+        )
+
+        if not student:
             return {
                 "already_marked": False,
                 "student_exists": False,
                 "message": "Student not found"
             }
-        
-        student_id = student_resp.data["id"]
-        
+
+        student_id = student["id"]
+
         # Check if attendance record exists
-        existing = supabase.table("attendance_records").select("*").eq("session_id", session_id).eq("student_id", student_id).execute()
-        
-        if existing.data and len(existing.data) > 0:
+        existing = db.fetch_one(
+            "SELECT created_at FROM attendance_records WHERE session_id = %s AND student_id = %s",
+            (session_id, student_id),
+        )
+
+        if existing:
             return {
                 "already_marked": True,
-                "student_name": student_resp.data["name"],
-                "roll_number": student_resp.data["roll_no"],
-                "marked_at": existing.data[0].get("created_at"),
+                "student_name": student["name"],
+                "roll_number": student["roll_no"],
+                "marked_at": existing.get("created_at"),
                 "message": "Attendance already marked for this roll number"
             }
-        
+
         return {
             "already_marked": False,
             "student_exists": True,
-            "student_name": student_resp.data["name"],
-            "roll_number": student_resp.data["roll_no"],
+            "student_name": student["name"],
+            "roll_number": student["roll_no"],
             "message": "Ready to mark attendance"
         }
         
@@ -1750,6 +1801,320 @@ def _mark_device_attendance(session_id: str, device_id: str, student_name: str, 
         "roll_number": roll_number,
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
+
+# ============================================================================
+# AUTHENTICATION & FRONTEND DATA ENDPOINTS (Neon Postgres)
+# ============================================================================
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+    full_name: Optional[str] = ""
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str
+    new_password: str
+
+
+class SessionCreateDirect(BaseModel):
+    branch: str
+    year: str
+    division: str
+    subject: Optional[str] = "General"
+    class_name: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    teacher_latitude: Optional[float] = None
+    teacher_longitude: Optional[float] = None
+    geofence_radius: Optional[float] = DEFAULT_GEOFENCE_RADIUS
+    use_teacher_location: Optional[bool] = True
+    capture_mode: Optional[str] = "teacher"
+
+
+class SessionUpdate(BaseModel):
+    status: Optional[str] = None
+    capture_mode: Optional[str] = None
+
+
+class ManualAttendanceRequest(BaseModel):
+    student_ids: List[str]
+
+
+@app.post("/auth/signup")
+async def signup(payload: SignupRequest):
+    email = payload.email.strip().lower()
+    existing = db.fetch_one("SELECT id FROM users WHERE lower(email) = %s", (email,))
+    if existing:
+        raise HTTPException(status_code=400, detail="An account with this email already exists")
+
+    pw_hash = hash_password(payload.password)
+    user = db.execute_returning(
+        """
+        INSERT INTO users (email, password_hash, full_name, role)
+        VALUES (%s, %s, %s, 'teacher')
+        RETURNING id, email, full_name, role, created_at
+        """,
+        (email, pw_hash, payload.full_name or ""),
+    )
+    if not user:
+        raise HTTPException(status_code=500, detail="Failed to create user")
+
+    token = create_access_token(user)
+    return {"user": user, "access_token": token}
+
+
+@app.post("/auth/login")
+async def login(payload: LoginRequest):
+    email = payload.email.strip().lower()
+    user = db.fetch_one("SELECT * FROM users WHERE lower(email) = %s", (email,))
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    if not user.get("password_hash"):
+        raise HTTPException(
+            status_code=401,
+            detail="Account migrated from Supabase. Please set a new password using Forgot/Reset Password.",
+        )
+
+    if not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    safe_user = {
+        "id": user["id"],
+        "email": user["email"],
+        "full_name": user.get("full_name"),
+        "role": user.get("role", "teacher"),
+    }
+    token = create_access_token(safe_user)
+    return {"user": safe_user, "access_token": token}
+
+
+@app.post("/auth/reset-password")
+async def reset_password(payload: ResetPasswordRequest):
+    email = payload.email.strip().lower()
+    user = db.fetch_one("SELECT id FROM users WHERE lower(email) = %s", (email,))
+    if not user:
+        raise HTTPException(status_code=404, detail="No account found with this email")
+
+    pw_hash = hash_password(payload.new_password)
+    db.execute("UPDATE users SET password_hash = %s WHERE id = %s", (pw_hash, user["id"]))
+    return {"success": True, "message": "Password updated successfully. You can now sign in."}
+
+
+@app.get("/auth/me")
+async def auth_me(current_user: Dict[str, Any] = Depends(get_current_user)):
+    return {"user": current_user}
+
+
+@app.get("/metadata")
+async def get_metadata():
+    """Fetch branches, academic_years, divisions, and subjects for session creation."""
+    try:
+        branches = db.fetch_all("SELECT name FROM branches ORDER BY name")
+        years = db.fetch_all("SELECT name FROM academic_years")
+        divisions = db.fetch_all("SELECT name FROM divisions ORDER BY name")
+        subjects = db.fetch_all("SELECT * FROM subjects ORDER BY code")
+        return {
+            "branches": branches,
+            "academic_years": years,
+            "divisions": divisions,
+            "subjects": subjects,
+        }
+    except Exception as e:
+        logger.exception("Error fetching metadata")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/dashboard/stats")
+async def get_dashboard_stats(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Fetch dashboard statistics and recent sessions for the logged-in teacher."""
+    teacher_id = current_user["id"]
+    try:
+        sess_count = db.fetch_one(
+            "SELECT COUNT(*) AS cnt FROM sessions WHERE teacher_id = %s", (teacher_id,)
+        )
+        att_count = db.fetch_one(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM attendance_records ar
+            JOIN sessions s ON s.id = ar.session_id
+            WHERE s.teacher_id = %s
+            """,
+            (teacher_id,),
+        )
+        recent = db.fetch_all(
+            "SELECT * FROM sessions WHERE teacher_id = %s ORDER BY created_at DESC LIMIT 5",
+            (teacher_id,),
+        )
+        active_cnt = sum(1 for s in recent if s.get("status") == "active")
+        return {
+            "totalSessions": sess_count["cnt"] if sess_count else 0,
+            "totalAttendance": att_count["cnt"] if att_count else 0,
+            "activeSessions": active_cnt,
+            "recentSessions": recent,
+        }
+    except Exception as e:
+        logger.exception("Error fetching dashboard stats")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/sessions")
+async def create_session_direct(
+    payload: SessionCreateDirect,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Create a new attendance session from the authenticated teacher dashboard."""
+    try:
+        now_utc = datetime.now(timezone.utc)
+        created = db.execute_returning(
+            """
+            INSERT INTO sessions (
+                teacher_id, branch, year, division, subject, class_name,
+                start_time, end_time, status, teacher_latitude, teacher_longitude,
+                location_captured_at, geofence_radius, use_teacher_location, capture_mode
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                current_user["id"],
+                payload.branch,
+                payload.year,
+                payload.division,
+                payload.subject,
+                payload.class_name,
+                payload.start_time,
+                payload.end_time,
+                payload.teacher_latitude,
+                payload.teacher_longitude,
+                now_utc if payload.teacher_latitude and payload.teacher_longitude else None,
+                payload.geofence_radius,
+                payload.use_teacher_location,
+                payload.capture_mode,
+            ),
+        )
+        if not created:
+            raise HTTPException(status_code=500, detail="Failed to create session")
+        return created
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Error creating session")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/sessions/{session_id}")
+async def get_session_by_id(session_id: str):
+    """Fetch a single session by ID."""
+    session = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (session_id,))
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
+
+
+@app.patch("/sessions/{session_id}")
+async def update_session_by_id(
+    session_id: str,
+    payload: SessionUpdate,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Update session status or capture_mode."""
+    updates = []
+    params: List[Any] = []
+    if payload.status is not None:
+        updates.append("status = %s")
+        params.append(payload.status)
+    if payload.capture_mode is not None:
+        updates.append("capture_mode = %s")
+        params.append(payload.capture_mode)
+
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields to update")
+
+    params.append(session_id)
+    updated = db.execute_returning(
+        f"UPDATE sessions SET {', '.join(updates)} WHERE id = %s RETURNING *",
+        params,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    if payload.status == "completed" and embedding_manager:
+        embedding_manager.clear_cache(session_id)
+
+    return updated
+
+
+@app.get("/sessions/{session_id}/students")
+async def get_session_students(session_id: str, include_descriptors: bool = False):
+    """Fetch students belonging to a session's class (branch, year, division)."""
+    session = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (session_id,))
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    cols = "id, name, roll_no, face_descriptor" if include_descriptors else "id, name, roll_no"
+    students = db.fetch_all(
+        f"""
+        SELECT {cols} FROM students
+        WHERE branch ILIKE %s AND year ILIKE %s AND division ILIKE %s
+        ORDER BY roll_no
+        """,
+        (session["branch"], session["year"], session["division"]),
+    )
+    return {"total_count": len(students), "students": students}
+
+
+@app.post("/sessions/{session_id}/attendance/manual")
+async def mark_attendance_manual(
+    session_id: str,
+    payload: ManualAttendanceRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Manually mark attendance for a list of student IDs."""
+    if not payload.student_ids:
+        return {"marked": 0, "already_marked": 0}
+
+    marked = 0
+    already_marked = 0
+    for sid in payload.student_ids:
+        row = db.execute_returning(
+            """
+            INSERT INTO attendance_records (session_id, student_id, verification_method)
+            VALUES (%s, %s, 'manual')
+            ON CONFLICT (session_id, student_id) DO NOTHING
+            RETURNING id
+            """,
+            (session_id, sid),
+        )
+        if row:
+            marked += 1
+        else:
+            already_marked += 1
+
+    return {"marked": marked, "already_marked": already_marked}
+
+
+@app.get("/students/lookup")
+async def lookup_student(roll_no: str, branch: str, year: str, division: str):
+    """Look up a single student by roll_no and class."""
+    student = db.fetch_one(
+        """
+        SELECT id, name, roll_no, face_descriptor
+        FROM students
+        WHERE roll_no = %s AND branch ILIKE %s AND year ILIKE %s AND division ILIKE %s
+        """,
+        (roll_no, branch, year, division),
+    )
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return student
+
 
 if __name__ == "__main__":
     import uvicorn

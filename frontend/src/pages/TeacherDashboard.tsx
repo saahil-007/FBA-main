@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { supabase } from "@/lib/supabase";
+import { apiFetch, authApi, getStoredUser } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Loader2, LogOut, User, Camera, History, Users, CheckCircle, Activity, ChevronRight } from "lucide-react";
@@ -24,36 +24,24 @@ const TeacherDashboard = () => {
   }, []);
 
   const checkUser = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) {
+    const stored = getStoredUser();
+    if (!stored) {
       navigate("/login");
     } else {
-      setUser(user);
+      setUser(stored);
     }
   };
 
   const fetchStats = async () => {
     try {
       setLoading(true);
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return;
-
-      const [
-        { count: sessionsCount },
-        { count: attendanceCount },
-        { data: recentData }
-      ] = await Promise.all([
-        supabase.from("sessions").select("*", { count: 'exact', head: true }).eq("teacher_id", user.id),
-        supabase.from("attendance_records").select("*, sessions!inner(teacher_id)", { count: 'exact', head: true }).eq("sessions.teacher_id", user.id),
-        supabase.from("sessions").select("*").eq("teacher_id", user.id).order("created_at", { ascending: false }).limit(5)
-      ]);
-
+      const data = await apiFetch("/dashboard/stats");
       setStats({
-        totalSessions: sessionsCount || 0,
-        totalAttendance: attendanceCount || 0,
-        activeSessions: recentData?.filter(s => s.status === 'active').length || 0
+        totalSessions: data.totalSessions || 0,
+        totalAttendance: data.totalAttendance || 0,
+        activeSessions: data.activeSessions || 0,
       });
-      setRecentSessions(recentData || []);
+      setRecentSessions(data.recentSessions || []);
     } catch (error) {
       console.error("Error fetching stats:", error);
       toast.error("Failed to load dashboard insights");
@@ -63,7 +51,7 @@ const TeacherDashboard = () => {
   };
 
   const handleLogout = async () => {
-    await supabase.auth.signOut();
+    authApi.logout();
     navigate("/login");
   };
 

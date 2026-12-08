@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Loader2, ArrowLeft, FileText, Table as TableIcon, Users, CheckCircle2, Link as LinkIcon, Share2 } from "lucide-react";
 import { toast } from "sonner";
-import { supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
 
 import { API_URL } from "@/config";
@@ -28,30 +28,13 @@ const SessionDetails = () => {
   const fetchData = async () => {
     try {
       setLoading(true);
-      const { data: sessionData, error: sessionError } = await supabase
-        .from("sessions")
-        .select("*")
-        .eq("id", sessionId)
-        .single();
-      
-      if (sessionError) throw sessionError;
+      const [sessionData, studentsData, attendanceData] = await Promise.all([
+        apiFetch(`/sessions/${sessionId}`),
+        apiFetch(`/sessions/${sessionId}/students`),
+        apiFetch(`/sessions/${sessionId}/attendance`),
+      ]);
       setSession(sessionData);
-
-      // Fetch total students for this session's class
-      const { count, error: countError } = await supabase
-        .from("students")
-        .select("*", { count: 'exact', head: true })
-        .ilike("branch", sessionData.branch)
-        .ilike("year", sessionData.year)
-        .ilike("division", sessionData.division);
-      
-      if (!countError && count !== null) {
-        setTotalStudents(count);
-      }
-
-      const response = await fetch(`${API_URL}/sessions/${sessionId}/attendance`);
-      if (!response.ok) throw new Error("Failed to fetch attendance");
-      const attendanceData = await response.json();
+      setTotalStudents(studentsData.total_count ?? 0);
       setAttendance(attendanceData);
     } catch (error) {
       console.error("Error fetching data:", error);

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { supabase } from "@/lib/supabase";
+import { apiFetch, authApi, getStoredUser } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -80,32 +80,21 @@ const NewAttendance = () => {
   }, [formData.subject, subjects]);
 
   const checkUser = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) {
+    const stored = getStoredUser();
+    if (!stored) {
       navigate("/login");
     } else {
-      setUser(user);
+      setUser(stored);
     }
   };
 
   const fetchData = async () => {
     try {
-      const [
-        { data: branchesData },
-        { data: yearsData },
-        { data: divisionsData },
-        { data: subjectsData }
-      ] = await Promise.all([
-        supabase.from("branches").select("*"),
-        supabase.from("academic_years").select("*"),
-        supabase.from("divisions").select("*"),
-        supabase.from("subjects").select("*")
-      ]);
-
-      setBranches(branchesData || []);
-      setYears(yearsData || []);
-      setDivisions(divisionsData || []);
-      setSubjects(subjectsData || []);
+      const meta = await apiFetch("/metadata");
+      setBranches(meta.branches || []);
+      setYears(meta.academic_years || []);
+      setDivisions(meta.divisions || []);
+      setSubjects(meta.subjects || []);
     } catch (error) {
       console.error("Error fetching data:", error);
       toast.error("Failed to load session configuration");
@@ -115,7 +104,7 @@ const NewAttendance = () => {
   };
 
   const handleLogout = async () => {
-    await supabase.auth.signOut();
+    authApi.logout();
     navigate("/login");
   };
 
@@ -208,35 +197,28 @@ const NewAttendance = () => {
 
       const selectedSubject = subjects.find(s => s.code === formData.subject);
 
-      const { data, error } = await supabase.from("sessions").insert({
-        teacher_id: user.id,
-        branch: formData.branch,
-        year: formData.year,
-        division: formData.division,
-        subject: selectedSubject?.name || formData.subject,
-        class_name: formData.classroom,
-        start_time: formData.startTime,
-        end_time: endTime,
-        status: 'active',
-        teacher_latitude: location?.lat,
-        teacher_longitude: location?.lon,
-        geofence_radius: DEFAULT_GEOFENCE_RADIUS,
-        use_teacher_location: true
-      }).select().single();
+      const data = await apiFetch("/sessions", {
+        method: "POST",
+        body: JSON.stringify({
+          branch: formData.branch,
+          year: formData.year,
+          division: formData.division,
+          subject: selectedSubject?.name || formData.subject,
+          class_name: formData.classroom,
+          start_time: formData.startTime,
+          end_time: endTime,
+          teacher_latitude: location?.lat,
+          teacher_longitude: location?.lon,
+          geofence_radius: DEFAULT_GEOFENCE_RADIUS,
+          use_teacher_location: true,
+        }),
+      });
 
-      if (error) throw error;
-      
       // Cache face descriptors in browser for faster processing
       try {
-        const { data: studentsData, error: studentsError } = await supabase
-          .from("students")
-          .select("id, name, roll_no, face_descriptor")
-          .eq("branch", formData.branch)
-          .eq("year", formData.year)
-          .eq("division", formData.division)
-          .not("face_descriptor", "is", null);
-
-        if (!studentsError && studentsData) {
+        const res = await apiFetch(`/sessions/${data.id}/students?include_descriptors=true`);
+        const studentsData = (res.students || []).filter((s: any) => s.face_descriptor);
+        if (studentsData.length > 0) {
           const cacheKey = `descriptors_${formData.branch}_${formData.year}_${formData.division}`;
           localStorage.setItem(cacheKey, JSON.stringify(studentsData));
           console.log(`Cached ${studentsData.length} descriptors for ${cacheKey}`);
@@ -276,13 +258,12 @@ const NewAttendance = () => {
   const handleModeSelection = async (mode: 'teacher' | 'student') => {
     if (!createdSessionId) return;
     
-    // Update session with capture mode
-    const { error } = await supabase
-      .from("sessions")
-      .update({ capture_mode: mode })
-      .eq("id", createdSessionId);
-    
-    if (error) {
+    try {
+      await apiFetch(`/sessions/${createdSessionId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ capture_mode: mode }),
+      });
+    } catch {
       toast.error("Failed to set capture mode");
       return;
     }

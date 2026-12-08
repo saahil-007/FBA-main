@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
-import { supabase } from "@/lib/supabase";
+import { authApi } from "@/lib/api";
 import { toast } from "sonner";
 
 const Login = () => {
@@ -13,24 +13,25 @@ const Login = () => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [resetMode, setResetMode] = useState(false);
   const navigate = useNavigate();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
-    
+
     try {
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email,
-        password,
-      });
-
-      if (error) throw error;
-
-      toast.success("Logged in successfully");
-      navigate("/teacher/dashboard");
+      if (resetMode) {
+        await authApi.resetPassword(email, password);
+        toast.success("Password updated! Please sign in with your new password.");
+        setResetMode(false);
+      } else {
+        await authApi.login(email, password);
+        toast.success("Logged in successfully");
+        navigate("/teacher/dashboard");
+      }
     } catch (error: any) {
-      toast.error(error.message || "Failed to sign in");
+      toast.error(error.message || (resetMode ? "Failed to reset password" : "Failed to sign in"));
     } finally {
       setLoading(false);
     }
@@ -70,10 +71,14 @@ const Login = () => {
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <Label htmlFor="password">Password</Label>
-              <a href="#" className="text-sm text-primary hover:underline">
-                Forgot password?
-              </a>
+              <Label htmlFor="password">{resetMode ? "New Password" : "Password"}</Label>
+              <button
+                type="button"
+                onClick={() => setResetMode(!resetMode)}
+                className="text-sm text-primary hover:underline"
+              >
+                {resetMode ? "Back to Sign In" : "Forgot / Reset password?"}
+              </button>
             </div>
             <div className="relative">
               <Input
@@ -96,7 +101,7 @@ const Login = () => {
           </div>
 
           <Button type="submit" size="lg" className="w-full h-12 text-base" disabled={loading}>
-            {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : "Sign In"}
+            {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : (resetMode ? "Set New Password" : "Sign In")}
           </Button>
         </form>
 

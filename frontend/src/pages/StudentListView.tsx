@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
-import { supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -41,56 +41,25 @@ const StudentListView = () => {
   }, [session]);
 
   useEffect(() => {
-    if (!sessionId || allStudents.length === 0) return;
+    if (!sessionId || session?.status !== 'active') return;
 
-    const channel = supabase
-      .channel(`student-view-${sessionId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'attendance_records',
-          filter: `session_id=eq.${sessionId}`
-        },
-        (payload) => {
-          const newRecord = payload.new;
-          const student = allStudents.find(s => s.id === newRecord.student_id);
-          
-          if (student) {
-            setPresentStudents(prev => {
-              if (prev.some(p => p.id === student.id)) return prev;
-              return [...prev, student];
-            });
-          } else {
-            fetchPresentStudents();
-          }
-        }
-      )
-      .subscribe();
+    const interval = setInterval(() => {
+      fetchPresentStudents();
+    }, 3000);
 
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [sessionId, allStudents]);
+    return () => clearInterval(interval);
+  }, [sessionId, session?.status]);
 
   const fetchAllStudents = async () => {
     if (!session) return;
-    
-    const { data, error } = await supabase
-      .from("students")
-      .select("id, name, roll_no")
-      .ilike("branch", session.branch)
-      .ilike("year", session.year)
-      .ilike("division", session.division);
-      
-    if (error) {
-      console.error("Error fetching students:", error);
-      return;
-    }
 
-    if (data) {
-      setAllStudents(data);
+    try {
+      const data = await apiFetch(`/sessions/${sessionId}/students`);
+      if (data?.students) {
+        setAllStudents(data.students);
+      }
+    } catch (error) {
+      console.error("Error fetching students:", error);
     }
   };
 
@@ -98,60 +67,41 @@ const StudentListView = () => {
     try {
       // Ensure backend validates session (auto-closes if expired)
       await fetch(`${API_URL}/sessions/${sessionId}/check-access`).catch(err => console.warn("Backend check skipped", err));
-    } catch (e) {
-      // Ignore errors, proceed with Supabase fetch
-    }
+      const data = await apiFetch(`/sessions/${sessionId}`);
 
-    const { data, error } = await supabase
-      .from("sessions")
-      .select("*")
-      .eq("id", sessionId)
-      .single();
+      if (data) {
+        // Check if session is older than 1 hour and still active
+        if (data.status === 'active') {
+          const createdAt = new Date(data.created_at).getTime();
+          const now = new Date().getTime();
+          const oneHour = 60 * 60 * 1000;
 
-    if (data) {
-      // Check if session is older than 1 hour and still active
-      if (data.status === 'active') {
-        const createdAt = new Date(data.created_at).getTime();
-        const now = new Date().getTime();
-        const oneHour = 60 * 60 * 1000;
-
-        if (now - createdAt > oneHour) {
-          data.status = 'completed';
+          if (now - createdAt > oneHour) {
+            data.status = 'completed';
+          }
         }
+        setSession(data);
       }
-      setSession(data);
+    } catch (e) {
+      console.error("Error fetching session details:", e);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const fetchPresentStudents = async () => {
-    const { data, error } = await supabase
-      .from("attendance_records")
-      .select(`
-        student_id,
-        students (
-          id,
-          name,
-          roll_no
-        )
-      `)
-      .eq("session_id", sessionId);
-
-    if (error) {
-      console.error("Error fetching present students:", error);
-      return;
-    }
-
-    if (data) {
-      const formatted = data.map((item: any) => {
-        const student = Array.isArray(item.students) ? item.students[0] : item.students;
-        return {
+    try {
+      const data = await apiFetch(`/sessions/${sessionId}/attendance`);
+      if (Array.isArray(data)) {
+        const formatted = data.map((item: any) => ({
           id: item.student_id,
-          name: student?.name || "Unknown",
-          roll_no: student?.roll_no || "N/A"
-        };
-      });
-      setPresentStudents(formatted);
+          name: item.name || "Unknown",
+          roll_no: item.roll_no || "N/A",
+        }));
+        setPresentStudents(formatted);
+      }
+    } catch (error) {
+      console.error("Error fetching present students:", error);
     }
   };
 

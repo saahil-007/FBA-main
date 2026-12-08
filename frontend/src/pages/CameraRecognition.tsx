@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import Webcam from "react-webcam";
-import { supabase } from "@/lib/supabase";
+import { apiFetch, getStoredUser } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { toast } from "sonner";
@@ -203,13 +203,9 @@ const CameraRecognition = () => {
   const checkSession = async () => {
     try {
       // 1. Check session status and teacher
-      const { data: session, error: sessionError } = await supabase
-        .from("sessions")
-        .select("*")
-        .eq("id", sessionId)
-        .single();
+      const session = await apiFetch(`/sessions/${sessionId}`);
 
-      if (sessionError || !session) {
+      if (!session) {
         toast.error("Session not found");
         navigate("/dashboard");
         return;
@@ -224,23 +220,16 @@ const CameraRecognition = () => {
       }
 
       // Fetch total students and current present count
-      const { count: totalCount } = await supabase
-        .from("students")
-        .select("*", { count: 'exact', head: true })
-        .ilike("branch", session.branch)
-        .ilike("year", session.year)
-        .ilike("division", session.division);
-      
-      const { count: currentCount } = await supabase
-        .from("attendance_records")
-        .select("*", { count: 'exact', head: true })
-        .eq("session_id", sessionId);
+      const [studentsRes, attendanceRes] = await Promise.all([
+        apiFetch(`/sessions/${sessionId}/students`),
+        apiFetch(`/sessions/${sessionId}/attendance`),
+      ]);
 
-      if (totalCount !== null) setTotalStudents(totalCount);
-      if (currentCount !== null) setPresentCount(currentCount);
+      setTotalStudents(studentsRes.total_count ?? 0);
+      setPresentCount(Array.isArray(attendanceRes) ? attendanceRes.length : 0);
 
       // 2. Check if current user is the teacher
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = getStoredUser();
       if (user && user.id === session.teacher_id) {
         setIsTeacher(true);
       }

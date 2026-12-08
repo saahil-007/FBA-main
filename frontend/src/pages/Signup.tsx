@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Eye, EyeOff, Check, Loader2, X } from "lucide-react";
-import { supabase } from "@/lib/supabase";
+import { authApi } from "@/lib/api";
 import { toast } from "sonner";
 
 const Signup = () => {
@@ -21,20 +21,10 @@ const Signup = () => {
     setLoading(true);
     
     try {
-      const { data, error } = await supabase.auth.signUp({
-        email,
-        password,
-        options: {
-          data: {
-            full_name: name,
-          }
-        }
-      });
+      await authApi.signup(email, password, name);
 
-      if (error) throw error;
-
-      toast.success("Account created! Please check your email for verification.");
-      navigate("/login");
+      toast.success("Account created successfully!");
+      navigate("/teacher/dashboard");
     } catch (error: any) {
       toast.error(error.message || "Failed to sign up");
     } finally {

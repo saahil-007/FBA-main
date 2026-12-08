@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -55,38 +55,14 @@ const AttendanceSession = () => {
   }, [sessionId]);
 
   useEffect(() => {
-    if (!sessionId || allStudents.length === 0) return;
+    if (!sessionId || session?.status !== 'active') return;
 
-    const channel = supabase
-      .channel(`attendance-${sessionId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'attendance_records',
-          filter: `session_id=eq.${sessionId}`
-        },
-        (payload) => {
-          const newRecord = payload.new;
-          const student = allStudents.find(s => s.id === newRecord.student_id);
-          
-          if (student) {
-            setPresentStudents(prev => {
-              if (prev.some(p => p.id === student.id)) return prev;
-              return [...prev, student];
-            });
-          } else {
-            fetchPresentStudents();
-          }
-        }
-      )
-      .subscribe();
+    const interval = setInterval(() => {
+      fetchPresentStudents();
+    }, 3000);
 
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [sessionId, allStudents]);
+    return () => clearInterval(interval);
+  }, [sessionId, session?.status]);
 
   // Real-time teacher location hook
   const { location: teacherLocation, error: locationError } = useTeacherLocation({
@@ -153,19 +129,9 @@ const AttendanceSession = () => {
   const refreshStudentCache = async () => {
     // Background refresh for cache validation
     try {
-      // Only load descriptors if in teacher mode (v1)
-      const selectQuery = isV1 
-        ? "id, name, roll_no, face_descriptor" 
-        : "id, name, roll_no";
-
-      const { data, error } = await supabase
-        .from("students")
-        .select(selectQuery)
-        .ilike("branch", session.branch)
-        .ilike("year", session.year)
-        .ilike("division", session.division);
-        
-      if (!error && data && data.length > 0) {
+      const res = await apiFetch(`/sessions/${sessionId}/students?include_descriptors=${isV1}`);
+      const data = res?.students;
+      if (data && data.length > 0) {
         const cacheKey = `descriptors_${session.branch}_${session.year}_${session.division}`;
         localStorage.setItem(cacheKey, JSON.stringify(data));
         console.log(`Background refresh: Updated cache with ${data.length} students`);
@@ -176,32 +142,22 @@ const AttendanceSession = () => {
   };
 
   const fetchStudentsFromDB = async () => {
-    // Only load descriptors if in teacher mode (v1)
-    const selectQuery = isV1 
-      ? "id, name, roll_no, face_descriptor" 
-      : "id, name, roll_no";
+    try {
+      const res = await apiFetch(`/sessions/${sessionId}/students?include_descriptors=${isV1}`);
+      const data = res?.students;
 
-    const { data, error } = await supabase
-      .from("students")
-      .select(selectQuery)
-      .ilike("branch", session.branch)
-      .ilike("year", session.year)
-      .ilike("division", session.division);
-      
-    if (error) {
+      if (data && data.length > 0) {
+        setAllStudents(data);
+        setCacheStatus('fresh');
+        const cacheKey = `descriptors_${session.branch}_${session.year}_${session.division}`;
+        localStorage.setItem(cacheKey, JSON.stringify(data));
+        console.log(`Fetched ${data.length} students from database and cached them`);
+      } else {
+        setCacheStatus('error');
+      }
+    } catch (error) {
       console.error("Error fetching students:", error);
       toast.error("Error fetching students list");
-      setCacheStatus('error');
-      return;
-    }
-
-    if (data && data.length > 0) {
-      setAllStudents(data);
-      setCacheStatus('fresh');
-      const cacheKey = `descriptors_${session.branch}_${session.year}_${session.division}`;
-      localStorage.setItem(cacheKey, JSON.stringify(data));
-      console.log(`Fetched ${data.length} students from database and cached them`);
-    } else {
       setCacheStatus('error');
     }
   };
@@ -215,32 +171,27 @@ const AttendanceSession = () => {
     
     setIsMarking(true);
     try {
-      const records = manualStudentIds.map(id => ({
-        session_id: sessionId,
-        student_id: id
-      }));
+      const result = await apiFetch(`/sessions/${sessionId}/attendance/manual`, {
+        method: "POST",
+        body: JSON.stringify({ student_ids: manualStudentIds }),
+      });
 
-      const { error } = await supabase
-        .from("attendance_records")
-        .insert(records);
-
-      if (error) {
-        if (error.code === '23505') toast.error("Some students were already marked present");
-        else throw error;
+      if (result.already_marked > 0 && result.marked === 0) {
+        toast.error("Selected students were already marked present");
       } else {
-        toast.success(`${manualStudentIds.length} student(s) marked present`);
-        
-        // Update local state for immediate UI feedback
-        const newlyMarkedStudents = allStudents.filter(s => manualStudentIds.includes(s.id));
-        setPresentStudents(prev => {
-          const existingIds = new Set(prev.map(p => p.id));
-          const filteredNew = newlyMarkedStudents.filter(s => !existingIds.has(s.id));
-          return [...prev, ...filteredNew];
-        });
-
-        setManualStudentIds([]);
-        setIsDialogOpen(false);
+        toast.success(`${result.marked} student(s) marked present`);
       }
+
+      // Update local state for immediate UI feedback
+      const newlyMarkedStudents = allStudents.filter(s => manualStudentIds.includes(s.id));
+      setPresentStudents(prev => {
+        const existingIds = new Set(prev.map(p => p.id));
+        const filteredNew = newlyMarkedStudents.filter(s => !existingIds.has(s.id));
+        return [...prev, ...filteredNew];
+      });
+
+      setManualStudentIds([]);
+      setIsDialogOpen(false);
     } catch (error) {
       console.error("Error marking students:", error);
       toast.error("Failed to mark students");
@@ -258,87 +209,51 @@ const AttendanceSession = () => {
   };
 
   const fetchSessionDetails = async () => {
-    const { data, error } = await supabase
-      .from("sessions")
-      .select("*")
-      .eq("id", sessionId)
-      .single();
+    try {
+      const data = await apiFetch(`/sessions/${sessionId}`);
+      setSession(data);
+      setLoading(false);
 
-    if (error || !data) {
+      console.log("Session loaded:", {
+        id: data.id,
+        status: data.status,
+        created_at: data.created_at,
+        classroom: data.classroom
+      });
+    } catch {
       toast.error("Session not found");
       navigate("/dashboard");
-      return;
     }
-
-    // Check if session is older than 1 hour and still active
-    // Temporarily disable this logic to prevent premature session completion
-    // if (data.status === 'active') {
-    //   const createdAt = new Date(data.created_at).getTime();
-    //   const now = new Date().getTime();
-    //   const oneHour = 60 * 60 * 1000;
-
-    //   if (now - createdAt > oneHour) {
-    //     data.status = 'completed';
-    //     // Optionally notify the user or update the DB (though backend already handles DB)
-    //   }
-    // }
-
-    setSession(data);
-    setLoading(false);
-    
-    // Debug log for session status
-    console.log("Session loaded:", {
-      id: data.id,
-      status: data.status,
-      created_at: data.created_at,
-      classroom: data.classroom
-    });
   };
 
   const fetchPresentStudents = async () => {
-    const { data, error } = await supabase
-      .from("attendance_records")
-      .select(`
-        student_id,
-        students (
-          id,
-          name,
-          roll_no
-        )
-      `)
-      .eq("session_id", sessionId);
-
-    if (error) {
-      console.error("Error fetching present students:", error);
-      return;
-    }
-
-    if (data) {
-      const formatted = data.map((item: any) => {
-        const student = Array.isArray(item.students) ? item.students[0] : item.students;
-        return {
+    try {
+      const data = await apiFetch(`/sessions/${sessionId}/attendance`);
+      if (Array.isArray(data)) {
+        const formatted = data.map((item: any) => ({
           id: item.student_id,
-          name: student?.name || "Unknown",
-          roll_no: student?.roll_no || "N/A"
-        };
-      });
-      console.log(`Fetched ${formatted.length} present students`);
-      setPresentStudents(formatted);
+          name: item.name || "Unknown",
+          roll_no: item.roll_no || "N/A",
+        }));
+        console.log(`Fetched ${formatted.length} present students`);
+        setPresentStudents(formatted);
+      }
+    } catch (error) {
+      console.error("Error fetching present students:", error);
     }
   };
 
   const endSession = async () => {
-    const { error } = await supabase
-      .from("sessions")
-      .update({ status: 'completed' })
-      .eq("id", sessionId);
-
-    if (error) {
-      toast.error("Failed to end session");
-    } else {
+    try {
+      await apiFetch(`/sessions/${sessionId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "completed" }),
+      });
       toast.success("Session ended and saved");
       fetch(`${API_URL}/clear-session-cache/${sessionId}`, { method: 'POST' }).catch(console.error);
-      setSession(prev => ({ ...prev, status: 'completed' }));
+      setSession((prev: any) => ({ ...prev, status: 'completed' }));
+    } catch {
+      toast.error("Failed to end session");
     }
   };
 
@@ -403,52 +318,24 @@ const AttendanceSession = () => {
   // v2 specific functions
   useEffect(() => {
     if (isV2 && session) {
-      // Get student count for this class
-      const fetchStudentCount = async () => {
-        const { count } = await supabase
-          .from("students")
-          .select("*", { count: 'exact', head: true })
-          .eq("branch", session.branch)
-          .eq("year", session.year)
-          .eq("division", session.division);
-        
-        if (count !== null) setTotalStudents(count);
+      const fetchCounts = async () => {
+        try {
+          const [studentsRes, attendanceRes] = await Promise.all([
+            apiFetch(`/sessions/${sessionId}/students`),
+            apiFetch(`/sessions/${sessionId}/attendance`),
+          ]);
+          if (studentsRes?.total_count !== undefined) setTotalStudents(studentsRes.total_count);
+          if (Array.isArray(attendanceRes)) setAttendanceCount(attendanceRes.length);
+        } catch (err) {
+          console.error("Error fetching v2 counts:", err);
+        }
       };
-      
-      fetchStudentCount();
-      
-      // Get initial attendance count
-      const fetchAttendanceCount = async () => {
-        const { count } = await supabase
-          .from("attendance_records")
-          .select("*", { count: 'exact', head: true })
-          .eq("session_id", sessionId);
-        
-        if (count !== null) setAttendanceCount(count);
-      };
-      
-      fetchAttendanceCount();
-      
-      // Subscribe to realtime updates
-      const subscription = supabase
-        .channel(`attendance_${sessionId}`)
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'attendance_records',
-            filter: `session_id=eq.${sessionId}`
-          },
-          () => {
-            setAttendanceCount(prev => prev + 1);
-          }
-        )
-        .subscribe();
-      
-      return () => {
-        subscription.unsubscribe();
-      };
+
+      fetchCounts();
+
+      if (session.status !== 'active') return;
+      const interval = setInterval(fetchCounts, 3000);
+      return () => clearInterval(interval);
     }
   }, [isV2, session, sessionId]);
 

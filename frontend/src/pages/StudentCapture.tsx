@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import Webcam from "react-webcam";
-import { supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -205,13 +205,14 @@ const StudentCapture = () => {
 
   const checkSessionAndAttendance = async () => {
     try {
-      const { data: session, error: sessionError } = await supabase
-        .from("sessions")
-        .select("*")
-        .eq("id", sessionId)
-        .single();
+      let session: any = null;
+      try {
+        session = await apiFetch(`/sessions/${sessionId}`);
+      } catch {
+        session = null;
+      }
 
-      if (sessionError || !session) {
+      if (!session) {
         setStep('link_expired');
         setError("This link is invalid or has expired. Please use a valid link.");
         setLoading(false);
@@ -308,17 +309,21 @@ const StudentCapture = () => {
       
       // Fetch from database
       console.log(`Querying DB for roll: ${roll}, branch: ${sessionInfo.branch}, year: ${sessionInfo.year}, div: ${sessionInfo.division}`);
-      
-      const { data: student, error } = await supabase
-        .from("students")
-        .select("id, name, roll_no, face_descriptor")
-        .eq("roll_no", roll)
-        .ilike("branch", sessionInfo.branch) // Use ilike for case-insensitive matching
-        .ilike("year", sessionInfo.year)
-        .ilike("division", sessionInfo.division)
-        .maybeSingle();
-      
-      if (error || !student) {
+
+      let student: any = null;
+      try {
+        const params = new URLSearchParams({
+          roll_no: roll,
+          branch: sessionInfo.branch,
+          year: sessionInfo.year,
+          division: sessionInfo.division,
+        });
+        student = await apiFetch(`/students/lookup?${params.toString()}`);
+      } catch {
+        student = null;
+      }
+
+      if (!student) {
         toast.error(`No student found with roll number ${roll}`);
         return false;
       }

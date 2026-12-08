@@ -4,7 +4,7 @@
   <img src="https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/React-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React">
   <img src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript">
-  <img src="https://img.shields.io/badge/Supabase-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white" alt="Supabase">
+  <img src="https://img.shields.io/badge/Neon-00E599?style=for-the-badge&logo=postgresql&logoColor=black" alt="Neon Postgres">
   <img src="https://img.shields.io/badge/Tailwind-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" alt="Tailwind CSS">
   <img src="https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
 </p>
@@ -29,7 +29,7 @@
 |---------|-------------|
 | 🎯 **AI-Powered Recognition** | State-of-the-art facial recognition using InsightFace models (buffalo_l) |
 | ⚡ **Instant Check-in** | Mark attendance within seconds - no cards, codes, or manual entry |
-| 🔒 **Secure & Private** | Encrypted biometric data storage with Supabase RLS policies |
+| 🔒 **Secure & Private** | Encrypted biometric data storage with JWT authentication & Neon Postgres |
 | 📱 **Mobile-Friendly** | Responsive design works on phones, tablets, and desktops |
 | 📊 **Real-time Analytics** | Live attendance tracking with exportable reports (CSV/PDF) |
 | 🏫 **Multi-Class Support** | Manage multiple branches, years, divisions, and subjects |
@@ -49,8 +49,8 @@
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐      │
-│  │   Frontend   │◄──►│   Backend    │◄──►│   Supabase   │      │
-│  │   (React)    │    │  (FastAPI)   │    │  (Postgres)  │      │
+│  │   Frontend   │◄──►│   Backend    │◄──►│ Neon Postgres│      │
+│  │   (React)    │    │  (FastAPI)   │    │  (Database)  │      │
 │  └──────────────┘    └──────────────┘    └──────────────┘      │
 │         │                   │                                      │
 │         │                   ▼                                      │
@@ -83,7 +83,7 @@
    - Face match confidence (> 0.45)
    - Geolocation (must be within ~15m of teacher)
    - Device Uniqueness (prevents proxy)
-10. **Attendance Marking**: Matches are recorded in Supabase.
+10. **Attendance Marking**: Matches are recorded in Neon Postgres.
 11. **Real-time Updates**: Frontend displays marked attendance instantly.
 
 ---
@@ -123,7 +123,7 @@ FBA/
 │   └── 📂 public/                 # Static assets
 │
 ├── 📂 student_faces/              # Student photo storage
-├── 📄 supabase_schema.sql         # Database schema
+└── 📄 neon_schema.sql            # Neon Postgres database schema
 ├── 📄 start-fba.bat              # Windows startup script
 ├── 📄 run-backend.bat            # Backend startup
 ├── 📄 run-frontend.bat           # Frontend startup
@@ -145,7 +145,7 @@ FBA/
 
 ### Accounts Needed
 
-1. **Supabase Account**: [https://supabase.com](https://supabase.com) (Free tier available)
+1. **Neon Account**: [https://neon.tech](https://neon.tech) (Free tier available)
 2. **Hugging Face Account**: [https://huggingface.co](https://huggingface.co) (For model downloads)
 3. **Railway Account** (Optional): [https://railway.app](https://railway.app) (Backend hosting)
 4. **Vercel Account** (Optional): [https://vercel.com](https://vercel.com) (Frontend hosting)
@@ -161,9 +161,9 @@ git clone https://github.com/yourusername/fba-attendance.git
 cd fba-attendance
 ```
 
-### Step 2: Supabase Setup
+### Step 2: Neon Postgres Setup
 
-1. **Create a new project** on [Supabase](https://supabase.com)
+1. **Create a new project** on [Neon](https://neon.tech)
 2. **Get your credentials** from Project Settings → API:
    - `SUPABASE_URL` (e.g., `https://xxxxxxxx.supabase.co`)
    - `SUPABASE_ANON_KEY` (public key)
@@ -201,10 +201,10 @@ copy .env.example .env
 **Configure your `.env` file:**
 
 ```env
-# Supabase Configuration
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_ANON_KEY=your-anon-key-here
-SUPABASE_KEY=your-service-role-key-here
+# Neon Postgres Configuration
+DATABASE_URL=postgresql://user:password@ep-xxx.aws.neon.tech/fba?sslmode=require
+DATABASE_URL_POOLED=postgresql://user:password@ep-xxx-pooler.aws.neon.tech/fba?sslmode=require
+JWT_SECRET=your-secret-key-here
 
 # Hugging Face Model Repository
 HF_REPO=public-data/insightface
@@ -244,9 +244,7 @@ copy .env.example .env
 **Configure your `.env` file:**
 
 ```env
-# Supabase Configuration
-VITE_SUPABASE_URL=https://your-project.supabase.co
-VITE_SUPABASE_ANON_KEY=your-anon-key-here
+# Backend API URL
 
 # Backend API URL
 VITE_API_URL=http://localhost:8000
@@ -274,15 +272,13 @@ cd backend
 python add_missing_students.py
 ```
 
-### Database Setup (Supabase)
+### Database Setup (Neon Postgres)
 
-Before deploying the backend, ensure your Supabase database is set up correctly.
+Before deploying the backend, ensure your Neon Postgres database is set up correctly.
 
-1.  **Run Initial Schema**: Execute `supabase_schema.sql` in the Supabase SQL Editor.
+1.  **Run Schema**: Execute `neon_schema.sql` against your Neon database (`psql "$DATABASE_URL" -f neon_schema.sql` or via the Neon SQL Editor).
 2.  **Run Migrations**: Execute the following files in order:
-    - `migrations/01_add_ip_to_attendance.sql` (Enables IP-based one-device enforcement)
-    - `migrations/02_add_location_to_sessions.sql` (Adds teacher location storage)
-    - `migrations/03_enforce_location_precision.sql` (Enforces 6-decimal precision for coordinates)
+    - `neon_schema.sql` (Includes IP-based one-device enforcement, teacher location storage, and 6-decimal coordinate precision)
 
 ---
 ## 🌐 Production Deployment
@@ -315,8 +311,8 @@ Add these variables in Railway Dashboard → Your Service → Variables:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `SUPABASE_URL` | Your Supabase project URL | `https://xxx.supabase.co` |
-| `SUPABASE_KEY` | Supabase service role key | `eyJ...` |
+| `DATABASE_URL` | Your Neon Postgres connection string | `postgresql://...` |
+| `JWT_SECRET` | Secret key for signing JWT auth tokens | `your-secret-key` |
 | `HF_REPO` | HuggingFace model repository | `public-data/insightface` |
 | `DET_MODEL_FILE` | Face detection model | `models/buffalo_l/det_10g.onnx` |
 | `REC_MODEL_FILE` | Face recognition model | `models/buffalo_l/w600k_r50.onnx` |
@@ -362,8 +358,7 @@ Add these variables in Vercel Dashboard → Your Project → Settings → Enviro
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `VITE_SUPABASE_URL` | Your Supabase project URL | `https://xxx.supabase.co` |
-| `VITE_SUPABASE_ANON_KEY` | Supabase anon/public key | `eyJ...` |
+| `VITE_API_URL` | Your deployed backend URL | `https://xxx.up.railway.app` |
 | `VITE_API_URL` | Railway backend URL | `https://your-backend.up.railway.app` |
 
 #### Step 3: Deploy
@@ -508,9 +503,9 @@ If you select "Student Mode":
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SUPABASE_URL` | ✅ | - | Supabase project URL |
-| `SUPABASE_KEY` | ✅ | - | Service role key (full access) |
-| `SUPABASE_ANON_KEY` | ⚠️ | - | Public anon key (alternative) |
+| `DATABASE_URL` | ✅ | - | Neon Postgres connection string |
+| `DATABASE_URL_POOLED` | ⚠️ | - | Pooled Neon Postgres connection string |
+| `JWT_SECRET` | ✅ | dev fallback | Secret key for signing JWT tokens |
 | `HF_REPO` | ❌ | `public-data/insightface` | HuggingFace model repo |
 | `DET_MODEL_FILE` | ❌ | `models/buffalo_l/det_10g.onnx` | Detection model path |
 | `REC_MODEL_FILE` | ❌ | `models/buffalo_l/w600k_r50.onnx` | Recognition model path |
@@ -522,8 +517,7 @@ If you select "Student Mode":
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `VITE_SUPABASE_URL` | ✅ | Supabase project URL |
-| `VITE_SUPABASE_ANON_KEY` | ✅ | Public anon key (safe to expose) |
+| `VITE_API_URL` | ✅ | Backend API URL |
 | `VITE_API_URL` | ✅ | Backend API URL |
 
 ---
@@ -610,7 +604,7 @@ npm install
 #### Problem: `Row Level Security violation`
 **Solution:**
 ```sql
--- In Supabase SQL Editor, check RLS policies:
+-- Check users and students in Neon SQL Editor:
 SELECT * FROM pg_policies WHERE tablename = 'students';
 
 -- Ensure proper policies exist:
@@ -641,18 +635,18 @@ This is normal behavior - students can only be marked once per session. Check if
 ### Data Protection
 
 - ✅ **Face descriptors** (not raw images) are stored in database
-- ✅ **Encrypted storage** via Supabase at-rest encryption
+- ✅ **Encrypted storage** via Neon at-rest encryption & TLS
 - ✅ **Row Level Security (RLS)** policies prevent unauthorized access
 - ✅ **HTTPS enforced** in production (Vercel/Railway default)
 - ✅ **No face images** transmitted after enrollment
 
 ### Best Practices
 
-1. **Use strong passwords** for Supabase and cloud accounts
+1. **Use strong passwords** for Neon and cloud accounts
 2. **Rotate API keys** regularly
-3. **Enable 2FA** on all accounts (Supabase, Railway, Vercel)
+3. **Enable 2FA** on all accounts (Neon, Railway, Vercel)
 4. **Review RLS policies** before production deployment
-5. **Monitor access logs** in Supabase Dashboard
+5. **Monitor access logs** in Neon Console
 6. **Limit CORS origins** to specific domains only
 
 ### Privacy Compliance
@@ -660,7 +654,7 @@ This is normal behavior - students can only be marked once per session. Check if
 - Students provide **consent** before face enrollment
 - Raw face images are **not stored** in production
 - Only **mathematical embeddings** (512-d vectors) are retained
-- Data can be **deleted permanently** via Supabase dashboard
+- Data can be **deleted permanently** via Neon Console or SQL
 
 ---
 
@@ -757,7 +751,7 @@ This project uses the following open-source technologies:
 
 - **[FastAPI](https://fastapi.tiangolo.com/)** - Modern, fast web framework
 - **[React](https://react.dev/)** - UI library for building interfaces
-- **[Supabase](https://supabase.com/)** - Open source Firebase alternative
+- **[Neon](https://neon.tech/)** - Serverless Postgres database
 - **[InsightFace](https://github.com/deepinsight/insightface)** - Face analysis library
 - **[ONNX Runtime](https://onnxruntime.ai/)** - Cross-platform ML acceleration
 - **[Tailwind CSS](https://tailwindcss.com/)** - Utility-first CSS framework
