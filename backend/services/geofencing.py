@@ -89,13 +89,13 @@ class GeofencingService:
         classroom_lon: Optional[float],
         student_lat: float,
         student_lon: float,
-        radius_meters: Optional[float] = None
+        radius_meters: Optional[float] = None,
+        student_accuracy: Optional[float] = None,
     ) -> dict:
         """
         Validate student location against classroom geofence.
         Returns detailed validation result.
         """
-        # Add logging for debugging
         import logging
         logger = logging.getLogger(__name__)
 
@@ -106,30 +106,41 @@ class GeofencingService:
                 "distance_meters": None,
                 "is_within_geofence": False
             }
-        
+
+        if student_accuracy is not None and student_accuracy > 150:
+            return {
+                "valid": False,
+                "error": f"GPS accuracy too low ({student_accuracy:.0f}m). Please enable precise location.",
+                "distance_meters": None,
+                "is_within_geofence": False,
+                "classroom_radius": radius_meters if radius_meters is not None else self.default_radius,
+            }
+
         # Use provided radius or default
         radius = radius_meters if radius_meters is not None else self.default_radius
-        
-        # ROBUSTNESS FIX: Enforce a minimum radius of 25 meters.
-        # Indoor GPS accuracy is often poor (10-20m error is common).
-        # If the teacher/default set a very small radius (e.g. 10m), we override it 
-        # to prevent valid students from being blocked due to minor GPS drift.
-        effective_radius = max(radius, 25.0)
-        
+
+        # Enforce a minimum base radius of 25m plus a capped GPS accuracy buffer (up to 30m)
+        base_radius = max(radius, 25.0)
+        accuracy_buffer = min(max(student_accuracy, 0.0), 30.0) if student_accuracy is not None else 0.0
+        effective_radius = base_radius + accuracy_buffer
+
         distance = self.calculate_distance(
             classroom_lat, classroom_lon,
             student_lat, student_lon
         )
-        
+
         is_within = distance <= effective_radius
-        
-        logger.info(f"Geofence check: Dist={distance:.2f}m, Radius={effective_radius}m (Original={radius}), Valid={is_within}")
-        
+
+        logger.info(
+            f"Geofence check: Dist={distance:.2f}m, Radius={effective_radius:.1f}m "
+            f"(Base={base_radius}, AccBuffer={accuracy_buffer:.1f}), Valid={is_within}"
+        )
+
         return {
             "valid": is_within,
             "distance_meters": round(distance, 2),
             "is_within_geofence": is_within,
-            "classroom_radius": effective_radius,
+            "classroom_radius": round(effective_radius, 1),
             "classroom_location": {"lat": classroom_lat, "lon": classroom_lon},
             "student_location": {"lat": student_lat, "lon": student_lon}
         }

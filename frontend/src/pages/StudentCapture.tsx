@@ -405,11 +405,11 @@ const StudentCapture = () => {
 
     navigator.geolocation.getCurrentPosition(
       async (position) => {
-        // Use 5 decimal places for high accuracy (~1.1m precision) as requested
         const lat = Number(position.coords.latitude.toFixed(5));
         const lon = Number(position.coords.longitude.toFixed(5));
-        setLocation({ lat, lon });
-        
+        const accuracy = position.coords.accuracy;
+        setLocation({ lat, lon, accuracy } as any);
+
         try {
           const response = await fetch(`${API_URL}/validate-location`, {
             method: 'POST',
@@ -417,7 +417,8 @@ const StudentCapture = () => {
             body: JSON.stringify({
               session_id: sessionId,
               student_lat: lat,
-              student_lon: lon
+              student_lon: lon,
+              student_accuracy: accuracy,
             })
           });
           
@@ -445,10 +446,14 @@ const StudentCapture = () => {
             console.log("Location invalid, setting state...");
             setIsWithinClassroom(false);
             setDistanceFromClassroom(validation.distance_meters);
-            const dist = validation.distance_meters !== undefined && validation.distance_meters !== null 
-              ? validation.distance_meters.toFixed(1) 
-              : "unknown";
-            setLocationError(`You're ${dist}m away from the classroom. Please move within ${validation.classroom_radius || 15}m.`);
+            if (validation.error) {
+              setLocationError(validation.error);
+            } else {
+              const dist = validation.distance_meters !== undefined && validation.distance_meters !== null 
+                ? validation.distance_meters.toFixed(1) 
+                : "unknown";
+              setLocationError(`You're ${dist}m away from the classroom. Please move within ${validation.classroom_radius || 25}m.`);
+            }
           }
         } catch (err) {
           console.error("Error validating location:", err);
@@ -487,12 +492,15 @@ const StudentCapture = () => {
       formData.append("file", blob, "capture.jpg");
 
       // Call recognition API with specific roll number for fast comparison
+      const params = new URLSearchParams({
+        student_lat: location.lat.toString(),
+        student_lon: location.lon.toString(),
+      });
+      if ((location as any).accuracy !== undefined) {
+        params.set("student_accuracy", String((location as any).accuracy));
+      }
       const response = await fetch(
-        `${API_URL}/student-recognize/${sessionId}/${rollNumber}?` + 
-        new URLSearchParams({
-          student_lat: location.lat.toString(),
-          student_lon: location.lon.toString()
-        }),
+        `${API_URL}/student-recognize/${sessionId}/${rollNumber}?${params.toString()}`,
         {
           method: "POST",
           body: formData,

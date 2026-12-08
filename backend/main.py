@@ -714,6 +714,7 @@ class LocationValidationRequest(BaseModel):
     session_id: str
     student_lat: float
     student_lon: float
+    student_accuracy: Optional[float] = None
 
 @app.post("/validate-location")
 async def validate_location(request: LocationValidationRequest):
@@ -756,7 +757,8 @@ async def validate_location(request: LocationValidationRequest):
             classroom_lon=geofence_lon,
             student_lat=request.student_lat,
             student_lon=request.student_lon,
-            radius_meters=radius
+            radius_meters=radius,
+            student_accuracy=request.student_accuracy,
         )
         
         return validation_result
@@ -1108,7 +1110,8 @@ async def student_recognize(
     student_lat: float,
     student_lon: float,
     request: Request,
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    student_accuracy: Optional[float] = None,
 ):
     """
     Fast face recognition for a specific student (used in auto-detection mode).
@@ -1176,7 +1179,8 @@ async def student_recognize(
                 classroom_lon=geofence_lon,
                 student_lat=student_lat,
                 student_lon=student_lon,
-                radius_meters=session.get("geofence_radius", 15)
+                radius_meters=session.get("geofence_radius", 15),
+                student_accuracy=student_accuracy,
             )
              
              distance_from_classroom = validation["distance_meters"]
